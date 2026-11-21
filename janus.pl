@@ -5094,13 +5094,58 @@ sub _split_authority {
   return ($hp, "");
 }
 
+# Names this machine's own hosts file points at loopback. A DNS-rebinding
+# attacker cannot add entries here, so honouring them keeps the guard intact --
+# while a literal string match would reject anyone who reaches the GUI through
+# an /etc/hosts alias (janus.local, ...), making every API call fail with 403.
+my %LOOPBACK_ALIAS;
+my $LOOPBACK_ALIAS_STAMP = 0;
+sub _loopback_alias {
+  my ($name) = @_;
+  return 0 if !defined($name) || $name eq "";
+  my @files = ();
+  if ($^O eq "MSWin32") {
+    my $root = $ENV{SystemRoot} || $ENV{windir} || "C:\\Windows";
+    push @files, $root . "\\System32\\drivers\\etc\\hosts";
+  } else {
+    push @files, "/etc/hosts";
+  }
+  # Re-read when a hosts file changes, so a live edit takes effect at once.
+  my $stamp = join(",", map { my @st = stat($_); @st ? $st[9] : 0 } @files);
+  if ($stamp ne $LOOPBACK_ALIAS_STAMP) {
+    %LOOPBACK_ALIAS = ();
+    for my $file (@files) {
+      open(my $fh, "<", $file) or next;
+      while (my $line = <$fh>) {
+        $line =~ s/\r//g;
+        $line =~ s/#.*//;
+        my @field = split(" ", $line);
+        next if @field < 2;
+        my $addr = shift @field;
+        next if $addr !~ /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|0:0:0:0:0:0:0:1|::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i;
+        for my $alias (@field) {
+          $alias =~ s/\.$//;
+          next if $alias eq "";
+          $LOOPBACK_ALIAS{lc $alias} = 1;
+        }
+      }
+      close($fh);
+    }
+    $LOOPBACK_ALIAS_STAMP = $stamp;
+  }
+  return $LOOPBACK_ALIAS{lc $name} ? 1 : 0;
+}
+
 # Reject /proxy requests whose Origin is not this server (rebinding guard).
 sub _is_local_authority {
   my ($hp) = @_;
   my ($h, $p) = _split_authority($hp);
   return 0 if $h eq "";
   return 0 if $p ne "" && $LISTEN_PORT && $p != $LISTEN_PORT;
-  return ($h eq "127.0.0.1" || $h eq "localhost" || $h eq "::1") ? 1 : 0;
+  $h =~ s/\.$//;
+  return 1 if $h eq "127.0.0.1" || $h eq "localhost" || $h eq "::1";
+  # Any other name is only local if this machine's hosts file says it is.
+  return _loopback_alias($h);
 }
 
 sub _handle_proxy {
